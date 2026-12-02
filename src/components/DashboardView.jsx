@@ -9,6 +9,12 @@ import RateCalculator from './RateCalculator';
 
 const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#fb7185', '#2dd4bf', '#a855f7', '#ec4899'];
 
+const isForLaminationQuality = (q) => (q || '').toLowerCase().includes('for lamination');
+const isBoppQuality = (q) => {
+  const s = (q || '').toLowerCase();
+  return s.includes('bopp') || (s.includes('laminated') && !s.includes('for lamination'));
+};
+
 const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
   const todayDate = useMemo(() => new Date(), []);
   
@@ -22,6 +28,7 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
   const todayStr = useMemo(() => shiftedTodayDate.toLocaleDateString(), [shiftedTodayDate]);
   
   // --- UNIFIED REPORTING STATE ---
+  const [plantView, setPlantView] = useState('fabric'); // 'fabric' | 'lamination'
   const [consumptionLogs, setConsumptionLogs] = useState([]);
   const [showAllMaterials, setShowAllMaterials] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState(() => {
@@ -52,7 +59,7 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     return Array.from(months).sort().reverse(); 
   }, [rolls, consumptionLogs, shiftedTodayDate]);
 
-  // 1. MASTER DATA PROCESSOR (Now entirely 8AM-8AM Shift Aligned)
+  // 1. MASTER DATA PROCESSOR (8AM-8AM Shift Aligned + Plant Separated)
   const processedData = useMemo(() => {
     const inStock = [];
     const producedToday = [];
@@ -62,6 +69,13 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     const dateMap = {};
 
     rolls.forEach(r => {
+      const bopp = isBoppQuality(r.quality);
+      const forLam = isForLaminationQuality(r.quality);
+
+      // Filter rolls by active plant view
+      if (plantView === 'fabric' && bopp) return;
+      if (plantView === 'lamination' && !bopp) return;
+
       // 8 AM Shift Adjustments for Production
       const createdD = new Date(r.created_at || todayDate);
       if (createdD.getHours() < 8) createdD.setDate(createdD.getDate() - 1);
@@ -79,8 +93,8 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
 
       if (rDateStr === todayStr) producedToday.push(r);
 
-      // 8 AM Shift Adjustments for Dispatch
-      if (r.status === 'dispatched' && r.dispatched_at) {
+      // 8 AM Shift Adjustments for Dispatch (Exclude "For Lamination" internal transfers from Sales)
+      if (r.status === 'dispatched' && r.dispatched_at && !forLam) {
         const dispD = new Date(r.dispatched_at);
         if (dispD.getHours() < 8) dispD.setDate(dispD.getDate() - 1);
         const dStr = dispD.toLocaleDateString();
@@ -100,7 +114,7 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     });
 
     return { inStock, producedToday, dispatchedToday, agedMap, totalAgedWeight, dateMap };
-  }, [rolls, todayStr, shiftedTodayDate, todayDate]);
+  }, [rolls, todayStr, shiftedTodayDate, todayDate, plantView]);
 
   // 2. TIMELINE CALCULATIONS (Monthly Activity Graph - Shift Aligned)
   const { timelineData, totalProdMonth, totalDispMonth } = useMemo(() => {
@@ -125,14 +139,23 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     return { timelineData: data, totalProdMonth: (pSum / 1000).toFixed(2), totalDispMonth: (dSum / 1000).toFixed(2) };
   }, [processedData.dateMap, shiftedTodayDate, selectedMonth]);
 
-  // 3. DYNAMIC CONSUMPTION CHART PREP
+  // 3. DYNAMIC CONSUMPTION CHART PREP (Plant Separated)
   const { consumptionChartData, uniqueMaterials, cumulativeTotals } = useMemo(() => {
     const dailyMap = {};
     const materialsSet = new Set();
     const totals = {};
 
+    const getShiftDateString = (dateString) => {
+      const d = new Date(dateString);
+      if (d.getHours() < 8) d.setDate(d.getDate() - 1);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
     consumptionLogs.forEach(log => {
-      if (!log.date.startsWith(selectedMonth)) return; 
+      if (!log.date.startsWith(selectedMonth)) return;
+      const isLamLog = log.plant === 'lamination';
+      if (plantView === 'fabric' && isLamLog) return;
+      if (plantView === 'lamination' && !isLamLog) return;
 
       if (!dailyMap[log.date]) {
         const dayString = parseInt(log.date.split('-')[2], 10).toString();
@@ -152,8 +175,29 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
       }
     });
 
+    // In Lamination view, also include dispatched "For Lamination" rolls as Base Fabric input
+    if (plantView === 'lamination') {
+      const baseFabricLabel = 'Base Fabric (For Lamination)';
+      rolls.forEach(r => {
+        if (isForLaminationQuality(r.quality) && r.status === 'dispatched' && r.dispatched_at) {
+          const shiftDate = getShiftDateString(r.dispatched_at);
+          if (!shiftDate.startsWith(selectedMonth)) return;
+
+          if (!dailyMap[shiftDate]) {
+            const dayString = parseInt(shiftDate.split('-')[2], 10).toString();
+            dailyMap[shiftDate] = { date: shiftDate, displayDate: dayString };
+          }
+          const kg = parseFloat(r.net_weight) || 0;
+          materialsSet.add(baseFabricLabel);
+          dailyMap[shiftDate][baseFabricLabel] = (dailyMap[shiftDate][baseFabricLabel] || 0) + kg;
+          totals[baseFabricLabel] = (totals[baseFabricLabel] || 0) + kg;
+        }
+      });
+    }
+
     const getSortValue = (name) => {
       const lower = name.toLowerCase();
+      if (lower.includes('base fabric')) return 5;
       if (lower.includes('pp') && !lower.includes('rpp') && !lower.includes('recycled')) return 10;
       if (lower.includes('rpp') || lower.includes('recycled')) return 20;
       const mat = materials.find(m => m.name === name);
@@ -172,7 +216,7 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
       uniqueMaterials: sortedMaterials,
       cumulativeTotals: totals
     };
-  }, [consumptionLogs, materials, selectedMonth]);
+  }, [consumptionLogs, materials, rolls, selectedMonth, plantView]);
 
   const materialLegendItems = useMemo(() => {
     return uniqueMaterials
@@ -184,7 +228,7 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
       .sort((a, b) => b.total - a.total);
   }, [uniqueMaterials, cumulativeTotals]);
 
-  // --- 4. SHIFT-ALIGNED EFFICIENCY CALCULATOR ---
+  // --- 4. SHIFT-ALIGNED EFFICIENCY CALCULATOR (Plant Separated) ---
   const { efficiencyChartData, efficiencyTotals } = useMemo(() => {
     const dailyStats = {};
 
@@ -195,7 +239,10 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     };
 
     consumptionLogs.forEach(log => {
-      if (!log.date.startsWith(selectedMonth)) return; 
+      if (!log.date.startsWith(selectedMonth)) return;
+      const isLamLog = log.plant === 'lamination';
+      if (plantView === 'fabric' && isLamLog) return;
+      if (plantView === 'lamination' && !isLamLog) return;
 
       if (!dailyStats[log.date]) {
         dailyStats[log.date] = { date: log.date, displayDate: parseInt(log.date.split('-')[2], 10).toString(), Consumption: 0, Production: 0, Wastage: 0 };
@@ -210,6 +257,24 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     });
 
     rolls.forEach(r => {
+      const bopp = isBoppQuality(r.quality);
+      const forLam = isForLaminationQuality(r.quality);
+
+      // Lamination consumption also includes dispatched "For Lamination" base rolls
+      if (plantView === 'lamination' && forLam && r.status === 'dispatched' && r.dispatched_at) {
+        const dispShiftDate = getShiftDateString(r.dispatched_at);
+        if (dispShiftDate.startsWith(selectedMonth)) {
+          if (!dailyStats[dispShiftDate]) {
+            dailyStats[dispShiftDate] = { date: dispShiftDate, displayDate: parseInt(dispShiftDate.split('-')[2], 10).toString(), Consumption: 0, Production: 0, Wastage: 0 };
+          }
+          dailyStats[dispShiftDate].Consumption += (parseFloat(r.net_weight) || 0);
+        }
+      }
+
+      // Production filtered by active plant
+      if (plantView === 'fabric' && bopp) return;
+      if (plantView === 'lamination' && !bopp) return;
+
       if (r.created_at) {
         const shiftDate = getShiftDateString(r.created_at);
         if (!shiftDate.startsWith(selectedMonth)) return; 
@@ -245,13 +310,18 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
 
     return { efficiencyChartData: sorted, efficiencyTotals: totals };
 
-  }, [consumptionLogs, rolls, selectedMonth]);
+  }, [consumptionLogs, rolls, selectedMonth, plantView]);
 
   // 5. FACTORY REPORT EXPORT LOGIC
   const downloadFactoryReport = () => {
     const wb = XLSX.utils.book_new();
 
-    const filteredLogs = consumptionLogs.filter(log => log.date.startsWith(selectedMonth));
+    const filteredLogs = consumptionLogs.filter(log => {
+      if (!log.date.startsWith(selectedMonth)) return false;
+      const isLamLog = log.plant === 'lamination';
+      return plantView === 'lamination' ? isLamLog : !isLamLog;
+    });
+
     const consumptionSheet = filteredLogs.map(c => {
       const row = { "Date": c.date, "Shift": c.shift };
       if (c.consumed_data && typeof c.consumed_data === 'object') {
@@ -285,22 +355,29 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
     }
     
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(statsSheet), `Sales_${selectedMonth}`);
-    XLSX.writeFile(wb, `KSF_Factory_Report_${selectedMonth}.xlsx`);
+    const prefix = plantView === 'lamination' ? 'KSF_Lamination_Report' : 'KSF_Factory_Report';
+    XLSX.writeFile(wb, `${prefix}_${selectedMonth}.xlsx`);
   };
 
   // RECENT ACTIVITY
   const recentActivity = useMemo(() => {
     const events = [];
     rolls.forEach(r => {
+      const bopp = isBoppQuality(r.quality);
+      const forLam = isForLaminationQuality(r.quality);
+
+      if (plantView === 'fabric' && bopp) return;
+      if (plantView === 'lamination' && !bopp) return;
+
       if (r.created_at) {
         events.push({ id: `${r.product_id}-p`, productId: r.product_id, type: 'Produced', icon: <PlusCircle size={14} className="text-green-500" />, time: new Date(r.created_at), terminal: r.device_name || 'Production', weight: r.net_weight });
       }
       if (r.status === 'dispatched' && r.dispatched_at) {
-        events.push({ id: `${r.product_id}-d`, productId: r.product_id, type: 'Sale', icon: <Send size={14} className="text-blue-500" />, time: new Date(r.dispatched_at), terminal: r.dispatched_by || 'KSF Logistics', weight: r.net_weight });
+        events.push({ id: `${r.product_id}-d`, productId: r.product_id, type: forLam ? 'To Lamination' : 'Sale', icon: <Send size={14} className="text-blue-500" />, time: new Date(r.dispatched_at), terminal: r.dispatched_by || 'KSF Logistics', weight: r.net_weight });
       }
     });
     return events.sort((a, b) => b.time - a.time).slice(0, 10);
-  }, [rolls]);
+  }, [rolls, plantView]);
 
   const qualityData = useMemo(() => {
     const c = {}; processedData.inStock.forEach(r => c[r.quality] = (c[r.quality] || 0) + (parseFloat(r.net_weight) || 0));
@@ -311,6 +388,22 @@ const DashboardView = React.memo(({ rolls, materials, isAdmin, fetchData }) => {
 
   return (
     <div className="space-y-4 pb-20 animate-in fade-in duration-500">
+
+      {/* --- PLANT VIEW TOGGLE --- */}
+      <div className="flex bg-gray-100 p-1.5 rounded-2xl gap-1 shadow-inner">
+        <button
+          onClick={() => setPlantView('fabric')}
+          className={`flex-1 py-2.5 flex items-center justify-center gap-2 text-[11px] font-black uppercase tracking-widest rounded-xl transition-all ${plantView === 'fabric' ? 'bg-white text-blue-600 shadow-sm' : 'text-gray-400 hover:text-gray-600'}`}
+        >
+          <Layers size={14} /> Fabric Plant
+        </button>
+        <button
+          onClick={() => setPlantView('lamination')}
+          className={`flex-1 py-2.5 flex items-center justify-center gap-2 text-[11px] font-black uppercase tracking-widest rounded-xl transition-all ${plantView === 'lamination' ? 'bg-white text-indigo-600 shadow-sm' : 'text-gray-400 hover:text-gray-600'}`}
+        >
+          <Package size={14} /> Lamination Plant
+        </button>
+      </div>
       
       {/* 1. STAT CARDS */}
       <div className="grid grid-cols-2 gap-3">

@@ -86,9 +86,13 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
   const [editItem, setEditItem] = useState(null); 
   const [isSaving, setIsSaving] = useState(false);
 
-  // --- DYNAMIC DAILY CONSUMPTION STATE ---
+  // --- DYNAMIC DAILY CONSUMPTION STATE (FABRIC PLANT) ---
   const [consumptionDate, setConsumptionDate] = useState(new Date().toLocaleDateString('en-CA'));
   const [consumptionShift, setConsumptionShift] = useState('Day Shift');
+
+  // --- DYNAMIC DAILY CONSUMPTION STATE (BOPP LAMINATION) ---
+  const [boppDate, setBoppDate] = useState(new Date().toLocaleDateString('en-CA'));
+  const [boppShift, setBoppShift] = useState('Day Shift');
   
   // --- DAILY LOGS HISTORY STATE ---
   const [dailyLogs, setDailyLogs] = useState([]);
@@ -104,6 +108,7 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
   });
   
   const [consumedItems, setConsumedItems] = useState(getInitialEntries());
+  const [boppConsumedItems, setBoppConsumedItems] = useState(getInitialEntries());
   const [newMaterial, setNewMaterial] = useState({ name: '', category: 'Polymers', stock_quantity: '', min_level: '' });
 
   const CATEGORIES = [
@@ -164,7 +169,7 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
     XLSX.writeFile(wb, `KSF_Materials_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
-  // MULTIPLE ITEM LOGIC (Main Form)
+  // MULTIPLE ITEM LOGIC (Fabric Plant Form)
   const handleItemChange = (category, uid, field, value) => {
     setConsumedItems(prev => ({
       ...prev,
@@ -181,6 +186,28 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
 
   const removeRow = (category, uid) => {
     setConsumedItems(prev => ({
+      ...prev,
+      [category]: prev[category].filter(item => item.uid !== uid)
+    }));
+  };
+
+  // MULTIPLE ITEM LOGIC (BOPP Lamination Form)
+  const handleBoppItemChange = (category, uid, field, value) => {
+    setBoppConsumedItems(prev => ({
+      ...prev,
+      [category]: prev[category].map(item => item.uid === uid ? { ...item, [field]: value } : item)
+    }));
+  };
+
+  const addBoppRow = (category) => {
+    setBoppConsumedItems(prev => ({
+      ...prev,
+      [category]: [...prev[category], { uid: Math.random().toString(), materialId: '', qty: '' }]
+    }));
+  };
+
+  const removeBoppRow = (category, uid) => {
+    setBoppConsumedItems(prev => ({
       ...prev,
       [category]: prev[category].filter(item => item.uid !== uid)
     }));
@@ -208,7 +235,7 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
     }));
   };
 
-  // --- 1. LOG NEW CONSUMPTION ---
+  // --- 1A. LOG NEW CONSUMPTION (FABRIC PLANT) ---
   const handleLogConsumption = async (e) => {
     e.preventDefault();
     setIsSaving(true);
@@ -247,12 +274,69 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
       const { error: logError } = await supabase.from('consumption_logs').insert([{
         date: consumptionDate,
         shift: consumptionShift,
+        plant: 'fabric',
         consumed_data: loggedData
       }]);
       if (logError) throw logError;
 
       setConsumedItems(getInitialEntries());
       alert("Shift consumption successfully logged and stock deducted!");
+      onUpdate();
+      fetchDailyLogs();
+      
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // --- 1B. LOG NEW CONSUMPTION (BOPP LAMINATION) ---
+  const handleLogBoppConsumption = async (e) => {
+    e.preventDefault();
+    setIsSaving(true);
+
+    try {
+      const updates = [];
+      const loggedData = {};
+
+      for (const cat of CATEGORIES) {
+        for (const item of boppConsumedItems[cat.name]) {
+          const val = parseFloat(item.qty);
+          if (item.materialId && val > 0) {
+            const dbItem = materials.find(m => m.id === item.materialId);
+            if (!dbItem) throw new Error(`Material not found in inventory.`);
+            if (val > dbItem.stock_quantity) {
+              throw new Error(`Insufficient stock for ${dbItem.name}. Tried to consume ${val}kg, but only ${dbItem.stock_quantity}kg available.`);
+            }
+            
+            updates.push({ id: dbItem.id, stock_quantity: dbItem.stock_quantity - val });
+            loggedData[dbItem.name] = (loggedData[dbItem.name] || 0) + val;
+          }
+        }
+      }
+
+      if (updates.length === 0) throw new Error("Please select and enter a weight for at least one material.");
+
+      const updatePromises = updates.map(u => 
+        supabase.from('raw_materials')
+          .update({ stock_quantity: u.stock_quantity })
+          .eq('id', u.id)
+      );
+      
+      const updateResults = await Promise.all(updatePromises);
+      updateResults.forEach(res => { if (res.error) throw res.error; });
+
+      const { error: logError } = await supabase.from('consumption_logs').insert([{
+        date: boppDate,
+        shift: boppShift,
+        plant: 'lamination',
+        consumed_data: loggedData
+      }]);
+      if (logError) throw logError;
+
+      setBoppConsumedItems(getInitialEntries());
+      alert("BOPP Lamination material consumption successfully logged and stock deducted!");
       onUpdate();
       fetchDailyLogs();
       
@@ -457,7 +541,11 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
       {mainTab === 'consumption' && (
         <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
           
+          {/* FABRIC PLANT MATERIAL CONSUMPTION CARD */}
           <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-gray-100">
+            <h3 className="text-[11px] font-black text-gray-800 uppercase tracking-widest flex items-center gap-2 mb-4">
+              <Layers size={14} className="text-blue-600" /> Fabric Plant Material Consumption
+            </h3>
             <form onSubmit={handleLogConsumption} className="space-y-4">
               <div className="flex gap-2 mb-2">
                 <input 
@@ -526,6 +614,79 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
             </form>
           </div>
 
+          {/* BOPP FABRIC MATERIAL CONSUMPTION CARD */}
+          <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-gray-100">
+            <h3 className="text-[11px] font-black text-gray-800 uppercase tracking-widest flex items-center gap-2 mb-4">
+              <Layers size={14} className="text-indigo-600" /> BOPP Fabric Material Consumption
+            </h3>
+            <form onSubmit={handleLogBoppConsumption} className="space-y-4">
+              <div className="flex gap-2 mb-2">
+                <input 
+                  type="date" required
+                  className="flex-1 bg-gray-50 border border-gray-100 p-3 rounded-xl font-bold text-sm text-gray-700 outline-none focus:ring-2 focus:ring-indigo-100 uppercase shadow-inner"
+                  value={boppDate} onChange={e => setBoppDate(e.target.value)}
+                />
+                <select 
+                  className="flex-1 bg-gray-50 border border-gray-100 p-3 rounded-xl font-bold text-sm text-gray-700 outline-none focus:ring-2 focus:ring-indigo-100 shadow-inner"
+                  value={boppShift} onChange={e => setBoppShift(e.target.value)}
+                >
+                  <option value="Day Shift">Day Shift</option>
+                  <option value="Night Shift">Night Shift</option>
+                </select>
+              </div>
+              
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 bg-gray-50/50 p-3 rounded-2xl border border-gray-50">
+                {CATEGORIES.map(cat => (
+                  <div key={cat.name} className="flex flex-col bg-white p-2.5 rounded-xl shadow-sm border border-gray-100 min-h-[120px]">
+                    <label className={`text-[10px] font-black uppercase flex items-center gap-1.5 mb-2 px-1 ${cat.text}`}>
+                      {cat.icon} {cat.name}
+                    </label>
+                    
+                    <div className="space-y-2 flex-1">
+                      {boppConsumedItems[cat.name].map((item) => (
+                        <div key={item.uid} className="flex flex-col gap-1.5 bg-gray-50 p-2 rounded-lg relative group border border-gray-100">
+                          {boppConsumedItems[cat.name].length > 1 && (
+                            <button 
+                              type="button" 
+                              onClick={() => removeBoppRow(cat.name, item.uid)}
+                              className="absolute -top-1.5 -right-1.5 bg-red-100 text-red-600 rounded-full p-0.5 opacity-0 group-hover:opacity-100 transition-opacity z-10 shadow-sm"
+                            >
+                              <X size={10} />
+                            </button>
+                          )}
+                          <MaterialDropdown 
+                            category={cat.name} 
+                            materials={materials} 
+                            selectedId={item.materialId} 
+                            onSelect={(id) => handleBoppItemChange(cat.name, item.uid, 'materialId', id)} 
+                          />
+                          <input 
+                            type="number" placeholder="Weight (kg)"
+                            className="w-full bg-white border border-gray-200 p-2.5 rounded-lg text-xs font-bold outline-none focus:border-indigo-400" 
+                            value={item.qty} 
+                            onChange={e => handleBoppItemChange(cat.name, item.uid, 'qty', e.target.value)} 
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    
+                    <button 
+                      type="button" 
+                      onClick={() => addBoppRow(cat.name)}
+                      className="mt-2 w-full py-1.5 border border-dashed border-gray-300 rounded-lg text-[9px] font-bold text-gray-500 uppercase flex items-center justify-center gap-1 hover:bg-gray-50 hover:text-indigo-600 transition-colors"
+                    >
+                      <Plus size={10} /> Add
+                    </button>
+                  </div>
+                ))}
+              </div>
+              
+              <button type="submit" disabled={isSaving} className="w-full py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs uppercase tracking-widest shadow-xl shadow-indigo-100 flex items-center justify-center gap-2 active:scale-[0.99] transition-all">
+                {isSaving ? <Loader2 size={16} className="animate-spin" /> : <><CheckCircle size={16} /> Validate & Deduct Live Inventory</>}
+              </button>
+            </form>
+          </div>
+
           <div className="bg-white p-5 rounded-[2rem] shadow-sm border border-gray-100">
             <h3 className="text-[11px] font-black text-gray-800 uppercase tracking-widest flex items-center gap-2 mb-4">
               <History size={14} className="text-blue-600" /> Shift Logs for {consumptionDate}
@@ -542,6 +703,9 @@ const MaterialsView = React.memo(({ materials, onUpdate }) => {
                     <div className="space-y-1 w-full md:w-auto">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-black text-gray-900 uppercase tracking-widest">{log.shift}</span>
+                        <span className={`px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider ${log.plant === 'lamination' ? 'bg-indigo-100 text-indigo-700' : 'bg-blue-100 text-blue-700'}`}>
+                          {log.plant === 'lamination' ? 'BOPP Lamination' : 'Fabric Plant'}
+                        </span>
                         <span className="text-[9px] font-bold text-gray-400">({new Date(log.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})})</span>
                       </div>
                       <div className="flex flex-wrap gap-1.5 mt-2">
